@@ -18,7 +18,7 @@ from emergentintegrations.llm.chat import LlmChat, UserMessage
 from emergentintegrations.llm.gemeni.image_generation import GeminiImageGeneration
 
 # Import video processing
-from moviepy.editor import ImageClip, TextClip, CompositeVideoClip, concatenate_videoclips
+from moviepy import ImageClip, TextClip, CompositeVideoClip, concatenate_videoclips
 from PIL import Image, ImageDraw, ImageFont
 import numpy as np
 
