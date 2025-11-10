@@ -235,7 +235,7 @@ Keep it engaging and platform-appropriate!"""
                 img_array = np.array(final_img)
                 
                 # Create clip
-                clip = ImageClip(img_array).set_duration(duration_per_clip)
+                clip = ImageClip(img_array).with_duration(duration_per_clip)
                 
                 # Add text overlay with scene number
                 try:
@@ -246,7 +246,7 @@ Keep it engaging and platform-appropriate!"""
                         font='Arial',
                         stroke_color='black',
                         stroke_width=2
-                    ).set_position(('center', 50)).set_duration(duration_per_clip)
+                    ).with_position(('center', 50)).with_duration(duration_per_clip)
                     
                     clip = CompositeVideoClip([clip, txt_clip])
                 except Exception as e:
