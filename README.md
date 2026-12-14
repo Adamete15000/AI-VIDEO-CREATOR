@@ -12,6 +12,14 @@ Pegas un tema, eliges plataforma, y la app escribe el guion, genera las imágene
 
 ---
 
+## Guía visual
+
+Hay una guía interactiva de una sola página en [`docs/index.html`](docs/index.html): replica la
+interfaz para clicar por ella, muestra el flujo de generación y los pasos de arranque. Se publica
+sola en GitHub Pages con cada push a `main` (workflow `pages.yml`).
+
+Para verla en local, abre el fichero directamente en el navegador — no necesita servidor ni internet.
+
 ## Arranque rápido (Docker, lo más fácil)
 
 ```bash
