@@ -1,0 +1,42 @@
+name: Publicar web
+
+# Activa GitHub Pages si aún no lo está y publica el contenido de docs/.
+# Se usa el token interno del workflow (permissions: pages: write), así que no
+# depende de los permisos del token personal.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Configurar Pages (lo activa si no existe)
+        uses: actions/configure-pages@v5
+        with:
+          enablement: true
+
+      - name: Empaquetar docs/
+        uses: actions/upload-pages-artifact@v3
+        with:
+          path: docs
+
+      - name: Desplegar
+        id: deployment
+        uses: actions/deploy-pages@v4
