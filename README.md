@@ -16,7 +16,8 @@ Pegas un tema, eliges plataforma, y la app escribe el guion, genera las imágene
 
 Hay una guía interactiva de una sola página en [`docs/index.html`](docs/index.html): replica la
 interfaz para clicar por ella, muestra el flujo de generación y los pasos de arranque. Se publica con
-GitHub Pages tomando la rama `main` y la carpeta `/docs` (Settings → Pages).
+GitHub Pages tomando la rama `main` y la carpeta `/docs` (Settings → Pages). El fichero
+`docs/.nojekyll` evita que Jekyll procese el contenido y rompa las rutas de la app compilada.
 
 La web publicada (`/docs`) tiene dos partes:
 
