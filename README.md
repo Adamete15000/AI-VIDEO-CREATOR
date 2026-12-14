@@ -15,10 +15,29 @@ Pegas un tema, eliges plataforma, y la app escribe el guion, genera las imágene
 ## Guía visual
 
 Hay una guía interactiva de una sola página en [`docs/index.html`](docs/index.html): replica la
-interfaz para clicar por ella, muestra el flujo de generación y los pasos de arranque. Se publica
-sola en GitHub Pages con cada push a `main` (workflow `pages.yml`).
+interfaz para clicar por ella, muestra el flujo de generación y los pasos de arranque. Se publica con
+GitHub Pages tomando la rama `main` y la carpeta `/docs` (Settings → Pages).
 
-Para verla en local, abre el fichero directamente en el navegador — no necesita servidor ni internet.
+La web publicada (`/docs`) tiene dos partes:
+
+| Ruta | Qué es |
+| --- | --- |
+| `docs/index.html` | Guía visual: réplica clicable, flujo, arranque y API |
+| `docs/app/` | **La aplicación real**, compilada en modo demo (`npm run build:demo`) |
+
+En modo demo el backend se simula en el navegador (`src/lib/demoApi.js`), así que la app funciona
+como web estática: se puede crear un vídeo, verlo en la tarjeta y descargarlo. Lógicamente no genera
+contenido nuevo con IA — eso necesita el backend y las claves.
+
+Para verla en local, abre `docs/index.html` directamente en el navegador (no necesita servidor). Para
+la app compilada hace falta servir la carpeta (`python3 -m http.server -d docs`), porque carga
+ficheros por HTTP.
+
+Regenerar la app publicada tras tocar el frontend:
+
+```bash
+cd frontend && npm run build:demo && rm -rf ../docs/app && cp -r build ../docs/app
+```
 
 ## Arranque rápido (Docker, lo más fácil)
 

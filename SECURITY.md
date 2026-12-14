@@ -43,7 +43,22 @@ si algún día lo haces público o un fork lo copia).
 | `.gitconfig` con la identidad del agente commiteado en el repo | Eliminado |
 | `backend/videos/*.mp4` (43 KB) versionado | Eliminado y añadido a `.gitignore` |
 
-## 3. Riesgos que quedan (por diseño, no son bugs)
+## 3. Telemetría de terceros (eliminada)
+
+`frontend/public/index.html` traía, heredado del andamiaje de Emergent, cuatro scripts externos que
+se ejecutaban en el navegador de **cualquiera** que abriera la app:
+
+| Script | Qué hacía |
+| --- | --- |
+| `assets.emergent.sh/scripts/emergent-main.js` | Instrumentación de la plataforma |
+| `unpkg.com/rrweb` + `rrweb-recorder…cloudfront.net` | **Grabación de sesión** (movimientos, clics, formularios) |
+| `posthog` con `phc_yJW1…` | Analítica de uso enviada a `us.i.posthog.com` |
+
+Se han eliminado todos, junto con el badge «Made with Emergent» y el `@import` de Google Fonts. La
+app ya no hace **ninguna petición externa** (verificado con el navegador: cero peticiones fuera del
+propio host), así que funciona sin conexión y no manda datos a nadie.
+
+## 4. Riesgos que quedan (por diseño, no son bugs)
 
 - **API sin autenticación.** Cualquiera que alcance el puerto 8000 puede lanzar generaciones y
   consumir tu cuota. Si la vas a publicar, pon delante un proxy con auth básica, un token de API o
@@ -53,7 +68,7 @@ si algún día lo haces público o un fork lo copia).
 - **Sin límite de tamaño/abuso.** `topic` está acotado a 500 caracteres, pero no hay rate limit por
   IP ni por usuario.
 
-## 4. Buenas prácticas para este repo
+## 5. Buenas prácticas para este repo
 
 - Nunca commitees `backend/.env`: está en `.gitignore`, pero revisa `git status` antes de un `add .`.
 - Si una clave aparece en un log, un issue o una captura, considérala comprometida y rótala.

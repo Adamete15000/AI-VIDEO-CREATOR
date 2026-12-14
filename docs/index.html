@@ -224,8 +224,8 @@
       y los pasos para ejecutarlo en tu máquina.
     </p>
     <div class="btns">
-      <a class="btn btn-primary" href="#demo">Probar la demo ↓</a>
-      <a class="btn btn-ghost" href="#arranque">Cómo arrancarlo</a>
+      <a class="btn btn-primary" href="./app/">Abrir la app real →</a>
+      <a class="btn btn-ghost" href="#demo">Ver el recorrido ↓</a>
     </div>
   </section>
 
@@ -362,8 +362,10 @@
 
           <p class="honest">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M12 9v4m0 4h.01"/><path d="M10.3 3.9L2.4 18a2 2 0 001.7 3h15.8a2 2 0 001.7-3L13.7 3.9a2 2 0 00-3.4 0z"/></svg>
-            <span>Esta demo está simulada: llama a las mismas funciones, pero sin gastar cuota de IA.
-            Para generar de verdad hace falta una clave (paso siguiente).</span>
+            <span>Esta demo está simulada: reproduce el flujo, pero sin gastar cuota de IA.
+            La aplicación de verdad —con las mismas pantallas, navegación y descarga— está en
+            <a href="./app/"><b>./app/</b></a>. Para generar vídeos reales hace falta una clave
+            (paso siguiente).</span>
           </p>
         </div>
 
@@ -442,6 +444,14 @@ docker compose up --build
 <span class="c"># 4</span>
 <span class="c"># web .... http://localhost:3000</span>
 <span class="c"># api .... http://localhost:8000/docs</span></pre>
+        </div>
+
+        <div class="card" style="margin-top:16px">
+          <h3 style="margin-top:0">Publicar esta web (GitHub Pages)</h3>
+          <p>En el repo: <b>Settings → Pages → Source</b>: <i>Deploy from a branch</i>, rama
+          <code class="inl">main</code> y carpeta <code class="inl">/docs</code>. Guarda y espera un
+          minuto. La guía queda en <code class="inl">usuario.github.io/AI-VIDEO-CREATOR/</code> y la
+          app en <code class="inl">…/app/</code>.</p>
         </div>
 
         <div class="card" style="margin-top:16px">

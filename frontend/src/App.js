@@ -1,6 +1,6 @@
 import { useState, useEffect } from "react";
 import "@/App.css";
-import { BrowserRouter, Routes, Route, Link, useNavigate } from "react-router-dom";
+import { BrowserRouter, HashRouter, Routes, Route, Link, useNavigate } from "react-router-dom";
 import axios from "axios";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle, CardFooter } from "@/components/ui/card";
@@ -11,6 +11,12 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import { Sparkles, Video, Lightbulb, Download, Clock, CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import { isDemo, demoVideoSrc } from "@/lib/demoApi";
+
+// En la demo estática (GitHub Pages) no hay servidor que resuelva rutas, así que
+// se usa HashRouter; con backend se mantiene BrowserRouter.
+const Router = isDemo ? HashRouter : BrowserRouter;
+const urlDelVideo = (id) => (isDemo ? demoVideoSrc() : `${API}/videos/${id}/download`);
 
 // Si no hay REACT_APP_BACKEND_URL, se usa ruta relativa /api (funciona detrás
 // de un proxy inverso). Antes generaba literalmente "undefined/api/videos".
@@ -430,6 +436,18 @@ const VideoCard = ({ video, showDetails = false }) => {
             {video.aspect_ratio}
           </Badge>
         </div>
+        {video.status === 'completed' && (
+          <video
+            src={urlDelVideo(video.id)}
+            controls
+            loop
+            muted
+            playsInline
+            preload="metadata"
+            data-testid={`preview-${video.id}`}
+            className="w-full max-h-64 rounded-lg border border-zinc-800 bg-black object-contain"
+          />
+        )}
         {video.status === 'generating' && (
           <div className="space-y-1">
             {/* Barra indeterminada: no sabemos el % real, así que no lo inventamos */}
@@ -503,7 +521,7 @@ const Navigation = () => {
 function App() {
   return (
     <div className="App">
-      <BrowserRouter>
+      <Router>
         <Navigation />
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
           <Routes>
@@ -513,7 +531,7 @@ function App() {
             <Route path="/library" element={<VideoLibrary />} />
           </Routes>
         </div>
-      </BrowserRouter>
+      </Router>
     </div>
   );
 }

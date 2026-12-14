@@ -22,6 +22,9 @@ out/
 # --- Artefactos generados en runtime ---
 backend/videos/
 *.mp4
+# ...pero el vídeo de ejemplo de la demo sí se versiona (lo usa docs/app)
+!frontend/public/demo-video.mp4
+!docs/app/demo-video.mp4
 *.log
 
 # --- Editores y sistema ---

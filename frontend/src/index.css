@@ -1,4 +1,5 @@
-@import url('https://fonts.googleapis.com/css2?family=Manrope:wght@400;500;600;700;800&family=Inter:wght@300;400;500;600;700&display=swap');
+/* Sin @import de Google Fonts: la app no hace ninguna petición externa y
+   funciona sin conexión. Se usan las fuentes del sistema (ver font-family). */
 
 @tailwind base;
 @tailwind components;
