@@ -9,12 +9,17 @@ import { Label } from "@/components/ui/label";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
-import { Progress } from "@/components/ui/progress";
 import { toast } from "sonner";
 import { Sparkles, Video, Lightbulb, Download, Clock, CheckCircle2, XCircle, Loader2 } from "lucide-react";
 
-const BACKEND_URL = process.env.REACT_APP_BACKEND_URL;
+// Si no hay REACT_APP_BACKEND_URL, se usa ruta relativa /api (funciona detrás
+// de un proxy inverso). Antes generaba literalmente "undefined/api/videos".
+const BACKEND_URL = (process.env.REACT_APP_BACKEND_URL || "").replace(/\/$/, "");
 const API = `${BACKEND_URL}/api`;
+
+// Extrae el mensaje de error que devuelve FastAPI ({"detail": "..."})
+const errorMessage = (error, fallback) =>
+  error?.response?.data?.detail || error?.message || fallback;
 
 const Dashboard = () => {
   const navigate = useNavigate();
@@ -109,7 +114,7 @@ const IdeaGenerator = () => {
       toast.success("Ideas generated successfully!");
     } catch (error) {
       console.error("Failed to generate ideas", error);
-      toast.error("Failed to generate ideas");
+      toast.error(errorMessage(error, "Failed to generate ideas"));
     } finally {
       setLoading(false);
     }
@@ -222,7 +227,7 @@ const VideoCreator = () => {
       }, 1500);
     } catch (error) {
       console.error("Failed to create video", error);
-      toast.error("Failed to create video");
+      toast.error(errorMessage(error, "Failed to create video"));
       setLoading(false);
     }
   };
@@ -370,6 +375,17 @@ const VideoCard = ({ video, showDetails = false }) => {
   };
 
   const config = statusConfig[video.status] || statusConfig.queued;
+
+  // Tiempo transcurrido desde que se encoló: el usuario ve que algo avanza
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    if (video.status !== 'generating') return undefined;
+    const id = setInterval(() => setNow(Date.now()), 1000);
+    return () => clearInterval(id);
+  }, [video.status]);
+  const elapsed = video.status === 'generating' && video.created_at
+    ? Math.max(0, Math.round((now - new Date(video.created_at).getTime()) / 1000))
+    : null;
   const StatusIcon = config.icon;
 
   const handleDownload = async () => {
@@ -387,7 +403,7 @@ const VideoCard = ({ video, showDetails = false }) => {
       toast.success("Download started!");
     } catch (error) {
       console.error("Download failed", error);
-      toast.error("Download failed");
+      toast.error(errorMessage(error, "Download failed"));
     }
   };
 
@@ -416,8 +432,13 @@ const VideoCard = ({ video, showDetails = false }) => {
         </div>
         {video.status === 'generating' && (
           <div className="space-y-1">
-            <Progress value={50} className="h-2" />
-            <p className="text-xs text-gray-500">Generating video...</p>
+            {/* Barra indeterminada: no sabemos el % real, así que no lo inventamos */}
+            <div className="h-2 w-full overflow-hidden rounded-full bg-zinc-800">
+              <div className="h-full w-1/3 animate-pulse rounded-full bg-gradient-to-r from-teal-500 to-cyan-500" />
+            </div>
+            <p className="text-xs text-gray-500">
+              Generating video… {elapsed !== null && `(${elapsed}s)`}
+            </p>
           </div>
         )}
       </CardContent>

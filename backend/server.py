@@ -1,61 +1,129 @@
-from fastapi import FastAPI, APIRouter, HTTPException, BackgroundTasks
-from fastapi.responses import FileResponse, StreamingResponse
-from dotenv import load_dotenv
-from starlette.middleware.cors import CORSMiddleware
-from motor.motor_asyncio import AsyncIOMotorClient
-import os
-import logging
-from pathlib import Path
-from pydantic import BaseModel, Field, ConfigDict
-from typing import List, Optional
-import uuid
-from datetime import datetime, timezone
 import asyncio
 import io
+import logging
+import os
+import re
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import List, Literal, Optional
 
-# Import AI services
-from emergentintegrations.llm.chat import LlmChat, UserMessage
-from emergentintegrations.llm.gemeni.image_generation import GeminiImageGeneration
+import numpy as np
+from dotenv import load_dotenv
+from fastapi import APIRouter, BackgroundTasks, FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
+from motor.motor_asyncio import AsyncIOMotorClient
 
 # Import video processing
-from moviepy import ImageClip, TextClip, CompositeVideoClip, concatenate_videoclips
-from PIL import Image, ImageDraw, ImageFont
-import numpy as np
+from moviepy import CompositeVideoClip, ImageClip, TextClip, concatenate_videoclips
+from PIL import Image, ImageDraw
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.middleware.cors import CORSMiddleware
+
+# Capa propia de proveedores de IA (sustituye a emergentintegrations)
+import providers
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
 
+
+def _require_env(name: str) -> str:
+    """Lee una variable obligatoria y falla con un mensaje claro si falta."""
+    value = os.environ.get(name, '').strip()
+    if not value:
+        raise RuntimeError(
+            f"Falta la variable de entorno {name}. "
+            f"Copia backend/.env.example a backend/.env y rellénala."
+        )
+    return value
+
+
 # MongoDB connection
-mongo_url = os.environ['MONGO_URL']
-client = AsyncIOMotorClient(mongo_url)
-db = client[os.environ['DB_NAME']]
-
-# Create the main app without a prefix
-app = FastAPI(title="Video Automation API", version="1.0.0")
-
-# Create a router with the /api prefix
-api_router = APIRouter(prefix="/api")
+mongo_url = _require_env('MONGO_URL')
+client = AsyncIOMotorClient(mongo_url, serverSelectionTimeoutMS=5000)
+DB_NAME = os.environ.get('DB_NAME', 'video_automation_db')
+db = client[DB_NAME]
 
 # Configure logging
 logging.basicConfig(
-    level=logging.INFO,
+    level=os.environ.get('LOG_LEVEL', 'INFO').upper(),
     format='%(asctime)s - %(name)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
 
-# Get API key
-EMERGENT_LLM_KEY = os.environ.get('EMERGENT_LLM_KEY')
+# Videos directory: fuera del árbol de código por defecto para no ensuciar el repo
+VIDEOS_DIR = Path(os.environ.get('VIDEOS_DIR', ROOT_DIR / 'videos')).resolve()
+VIDEOS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Create videos directory
-VIDEOS_DIR = ROOT_DIR / 'videos'
-VIDEOS_DIR.mkdir(exist_ok=True)
+# Un job que lleve más de esto "generating" se considera colgado
+STUCK_JOB_TIMEOUT_MINUTES = int(os.environ.get('STUCK_JOB_TIMEOUT_MINUTES', '30'))
+
+# Fuentes habituales en Linux/Mac/Windows. 'Arial' no existe en la mayoría de
+# contenedores, y TextClip fallaba silenciosamente (se perdía el rótulo).
+_FONT_CANDIDATES = (
+    "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+    "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+    "/usr/share/fonts/TTF/DejaVuSans-Bold.ttf",
+    "/System/Library/Fonts/Supplemental/Arial Bold.ttf",
+    "C:/Windows/Fonts/arialbd.ttf",
+)
+
+
+def _resolve_font() -> Optional[str]:
+    for candidate in _FONT_CANDIDATES:
+        if Path(candidate).exists():
+            return candidate
+    return None
+
+
+FONT_PATH = _resolve_font()
+if FONT_PATH is None:
+    logger.warning("No se ha encontrado ninguna fuente TTF: los vídeos irán sin rótulo")
+
+
+async def _fail_stuck_videos() -> int:
+    """Marca como fallidos los jobs que quedaron a medias (p. ej. tras un reinicio)."""
+    cutoff = (datetime.now(timezone.utc)
+              - timedelta(minutes=STUCK_JOB_TIMEOUT_MINUTES)).isoformat()
+    result = await db.videos.update_many(
+        {"status": {"$in": ["queued", "generating"]}, "created_at": {"$lt": cutoff}},
+        {"$set": {
+            "status": "failed",
+            "error": "La generación se interrumpió (reinicio del servicio o timeout).",
+        }},
+    )
+    if result.modified_count:
+        logger.warning(f"Marcados {result.modified_count} vídeos colgados como fallidos")
+    return result.modified_count
+
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    logger.info(f"Arrancando API. Vídeos en {VIDEOS_DIR}")
+    try:
+        await client.admin.command('ping')
+        logger.info(f"MongoDB conectado (db={DB_NAME})")
+        await _fail_stuck_videos()
+    except Exception as e:  # pragma: no cover - solo diagnóstico de arranque
+        logger.error(f"No se pudo conectar a MongoDB: {e}")
+    yield
+    client.close()
+    logger.info("MongoDB cerrado")
+
+
+# Create the main app without a prefix
+app = FastAPI(title="Video Automation API", version="1.0.0", lifespan=lifespan)
+
+# Create a router with the /api prefix
+api_router = APIRouter(prefix="/api")
 
 
 # ==================== Models ====================
 
 class IdeaGenerateRequest(BaseModel):
     topic: str = Field(..., min_length=1, max_length=500)
-    platform: str = Field(default="general")  # instagram, tiktok, youtube, general
+    platform: Literal["general", "instagram", "tiktok", "youtube"] = "general"
 
 class IdeaResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -67,8 +135,8 @@ class IdeaResponse(BaseModel):
 
 class VideoCreateRequest(BaseModel):
     topic: str = Field(..., min_length=1, max_length=500)
-    platform: str = Field(..., pattern="^(instagram|tiktok|youtube)$")
-    aspect_ratio: str = Field(default="auto")  # 9:16, 16:9, 1:1, auto
+    platform: Literal["instagram", "tiktok", "youtube"]
+    aspect_ratio: Literal["auto", "9:16", "16:9", "1:1"] = "auto"
 
 class VideoResponse(BaseModel):
     model_config = ConfigDict(extra="ignore")
@@ -89,11 +157,17 @@ class VideoResponse(BaseModel):
 
 class VideoGenerationService:
     def __init__(self):
-        self.llm_key = EMERGENT_LLM_KEY
-        self.image_gen = GeminiImageGeneration(api_key=self.llm_key)
+        if not providers.text_available():
+            logger.warning(
+                "Sin clave de texto (LLM_API_KEY): /api/ideas/generate y /api/videos/create fallarán."
+            )
+        if not providers.images_available():
+            logger.warning(
+                "Sin clave de imágenes (GOOGLE_API_KEY): los vídeos usarán imágenes de relleno."
+            )
     
     async def generate_script(self, topic: str, platform: str, aspect_ratio: str) -> str:
-        """Generate video script using GPT-5"""
+        """Generate video script with the configured LLM."""
         try:
             duration_map = {
                 "instagram": "15-30 seconds",
@@ -101,12 +175,6 @@ class VideoGenerationService:
                 "youtube": "30-60 seconds"
             }
             duration = duration_map.get(platform, "30 seconds")
-            
-            chat = LlmChat(
-                api_key=self.llm_key,
-                session_id=f"script_{uuid.uuid4()}",
-                system_message=f"You are a professional video script writer for social media. Create engaging, viral-worthy scripts."
-            ).with_model("openai", "gpt-5")
             
             prompt = f"""Create a compelling {duration} video script about: {topic}
 
@@ -125,18 +193,21 @@ Provide the script in this format:
 
 Keep it engaging and platform-appropriate!"""
             
-            message = UserMessage(text=prompt)
-            response = await chat.send_message(message)
-            
+            response = await providers.chat(
+                "You are a professional video script writer for social media. "
+                "Create engaging, viral-worthy scripts.",
+                prompt,
+            )
+
             logger.info(f"Generated script for topic: {topic}")
             return response
             
         except Exception as e:
             logger.error(f"Script generation failed: {e}")
-            raise Exception(f"Failed to generate script: {str(e)}")
+            raise Exception(f"Failed to generate script: {e}") from e
     
     async def generate_images(self, script: str, count: int = 5) -> List[bytes]:
-        """Generate images using Gemini imagen-3.0"""
+        """Generate images for each scene (Imagen if configured, fallback otherwise)."""
         try:
             # Extract scene descriptions from script
             scenes = []
@@ -154,17 +225,13 @@ Keep it engaging and platform-appropriate!"""
             
             # If we don't have enough scenes, create generic prompts
             while len(prompts) < count:
-                prompts.append(f"Abstract colorful background, modern design, vibrant, professional")
+                prompts.append("Abstract colorful background, modern design, vibrant, professional")
             
             # Generate images
             images = []
             for prompt in prompts[:count]:
                 try:
-                    image_bytes_list = await self.image_gen.generate_images(
-                        prompt=prompt,
-                        model="imagen-3.0-generate-002",
-                        number_of_images=1
-                    )
+                    image_bytes_list = await providers.generate_images(prompt, n=1)
                     if image_bytes_list:
                         images.append(image_bytes_list[0])
                     await asyncio.sleep(0.5)  # Rate limiting
@@ -178,7 +245,7 @@ Keep it engaging and platform-appropriate!"""
             
         except Exception as e:
             logger.error(f"Image generation failed: {e}")
-            raise Exception(f"Failed to generate images: {str(e)}")
+            raise Exception(f"Failed to generate images: {e}") from e
     
     def _create_fallback_image(self, width=1920, height=1080) -> bytes:
         """Create a colorful fallback image"""
@@ -238,19 +305,20 @@ Keep it engaging and platform-appropriate!"""
                 clip = ImageClip(img_array).with_duration(duration_per_clip)
                 
                 # Add text overlay with scene number
-                try:
-                    txt_clip = TextClip(
-                        f"Scene {i+1}",
-                        fontsize=50,
-                        color='white',
-                        font='Arial',
-                        stroke_color='black',
-                        stroke_width=2
-                    ).with_position(('center', 50)).with_duration(duration_per_clip)
-                    
-                    clip = CompositeVideoClip([clip, txt_clip])
-                except Exception as e:
-                    logger.warning(f"Failed to add text overlay: {e}")
+                if FONT_PATH:
+                    try:
+                        txt_clip = TextClip(
+                            f"Scene {i+1}",
+                            fontsize=50,
+                            color='white',
+                            font=FONT_PATH,
+                            stroke_color='black',
+                            stroke_width=2
+                        ).with_position(('center', 50)).with_duration(duration_per_clip)
+
+                        clip = CompositeVideoClip([clip, txt_clip])
+                    except Exception as e:
+                        logger.warning(f"Failed to add text overlay: {e}")
                 
                 clips.append(clip)
             
@@ -280,7 +348,7 @@ Keep it engaging and platform-appropriate!"""
             
         except Exception as e:
             logger.error(f"Video creation failed: {e}")
-            raise Exception(f"Failed to create video: {str(e)}")
+            raise Exception(f"Failed to create video: {e}") from e
 
 
 video_service = VideoGenerationService()
@@ -352,14 +420,8 @@ async def root():
 
 @api_router.post("/ideas/generate", response_model=IdeaResponse)
 async def generate_ideas(request: IdeaGenerateRequest):
-    """Generate content ideas using GPT-5"""
+    """Generate content ideas with the configured LLM."""
     try:
-        chat = LlmChat(
-            api_key=EMERGENT_LLM_KEY,
-            session_id=f"ideas_{uuid.uuid4()}",
-            system_message="You are a creative social media content strategist."
-        ).with_model("openai", "gpt-5")
-        
         platform_context = ""
         if request.platform != "general":
             platform_context = f" specifically for {request.platform.upper()}"
@@ -373,9 +435,10 @@ Each idea should be:
 
 Format: Return ONLY the ideas as a numbered list (1-8), one idea per line."""
         
-        message = UserMessage(text=prompt)
-        response = await chat.send_message(message)
-        
+        response = await providers.chat(
+            "You are a creative social media content strategist.", prompt
+        )
+
         # Parse ideas from response
         ideas = []
         for line in response.split('\n'):
@@ -403,9 +466,12 @@ Format: Return ONLY the ideas as a numbered list (1-8), one idea per line."""
         
         return IdeaResponse(**idea_doc)
         
-    except Exception as e:
-        logger.error(f"Idea generation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to generate ideas: {str(e)}")
+    except Exception:
+        logger.exception("Idea generation failed")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudieron generar las ideas. Revisa los logs del servidor.",
+        ) from None
 
 @api_router.post("/videos/create", response_model=VideoResponse)
 async def create_video(request: VideoCreateRequest, background_tasks: BackgroundTasks):
@@ -445,9 +511,12 @@ async def create_video(request: VideoCreateRequest, background_tasks: Background
         
         return VideoResponse(**video_doc)
         
-    except Exception as e:
-        logger.error(f"Video creation failed: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to create video: {str(e)}")
+    except Exception:
+        logger.exception("Video creation failed")
+        raise HTTPException(
+            status_code=500,
+            detail="No se pudo encolar el vídeo. Revisa los logs del servidor.",
+        ) from None
 
 @api_router.get("/videos", response_model=List[VideoResponse])
 async def list_videos():
@@ -464,9 +533,9 @@ async def list_videos():
         
         return [VideoResponse(**video) for video in videos]
         
-    except Exception as e:
-        logger.error(f"Failed to list videos: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to list videos: {str(e)}")
+    except Exception:
+        logger.exception("Failed to list videos")
+        raise HTTPException(status_code=500, detail="No se pudo listar los vídeos.") from None
 
 @api_router.get("/videos/{video_id}", response_model=VideoResponse)
 async def get_video(video_id: str):
@@ -487,9 +556,9 @@ async def get_video(video_id: str):
         
     except HTTPException:
         raise
-    except Exception as e:
-        logger.error(f"Failed to get video: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to get video: {str(e)}")
+    except Exception:
+        logger.exception("Failed to get video")
+        raise HTTPException(status_code=500, detail="No se pudo obtener el vídeo.") from None
 
 @api_router.get("/videos/{video_id}/download")
 async def download_video(video_id: str):
@@ -511,30 +580,60 @@ async def download_video(video_id: str):
         if not video_path.exists():
             raise HTTPException(status_code=404, detail="Video file does not exist")
         
+        # Nombre de descarga seguro: el título viene del topic que escribe el usuario
+        safe_title = re.sub(r'[^A-Za-z0-9 _-]', '', video['title']).strip() or 'video'
+        safe_title = safe_title.replace(' ', '_')[:80]
+
         return FileResponse(
             path=str(video_path),
             media_type="video/mp4",
-            filename=f"{video['title'].replace(' ', '_')}.mp4"
+            filename=f"{safe_title}.mp4"
         )
         
     except HTTPException:
         raise
+    except Exception:
+        logger.exception("Failed to download video")
+        raise HTTPException(status_code=500, detail="No se pudo descargar el vídeo.") from None
+
+
+# ==================== Health ====================
+
+@api_router.get("/health")
+async def health():
+    """Comprueba el estado real del servicio (BD incluida)."""
+    mongo_ok = True
+    try:
+        await client.admin.command('ping')
     except Exception as e:
-        logger.error(f"Failed to download video: {e}")
-        raise HTTPException(status_code=500, detail=f"Failed to download video: {str(e)}")
+        mongo_ok = False
+        logger.warning(f"Healthcheck: MongoDB no responde ({e})")
+
+    payload = {
+        "status": "ok" if mongo_ok else "degraded",
+        "version": app.version,
+        "mongo": "up" if mongo_ok else "down",
+        "providers": providers.describe(),
+        "videos_dir": str(VIDEOS_DIR),
+        "font_configured": bool(FONT_PATH),
+    }
+    return JSONResponse(status_code=200 if mongo_ok else 503, content=payload)
 
 
 # Include the router in the main app
 app.include_router(api_router)
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_credentials=True,
-    allow_origins=os.environ.get('CORS_ORIGINS', '*').split(','),
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-@app.on_event("shutdown")
-async def shutdown_db_client():
-    client.close()
+# CORS: `allow_credentials=True` junto con `allow_origins=["*"]` no es válido
+# (los navegadores lo rechazan) y además abre la API a cualquier web.
+# Sin la variable CORS_ORIGINS se sirve sin CORS, que es lo seguro por defecto.
+_allowed_origins = [o.strip() for o in os.environ.get('CORS_ORIGINS', '').split(',') if o.strip()]
+if _allowed_origins:
+    app.add_middleware(
+        CORSMiddleware,
+        allow_origins=_allowed_origins,
+        allow_credentials=True,
+        allow_methods=["GET", "POST"],
+        allow_headers=["Content-Type"],
+    )
+else:
+    logger.info("CORS desactivado (define CORS_ORIGINS para permitir un frontend externo)")

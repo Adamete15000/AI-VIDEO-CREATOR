@@ -1,0 +1,19 @@
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+extend-exclude = ["videos", ".venv"]
+
+[tool.ruff.lint]
+# Criterio pragmático para un proyecto heredado: errores reales, imports y bugs.
+# No se activan reglas de estilo agresivas (UP, TRY, BLE) para no reescribir el código.
+select = ["E", "F", "I", "B"]
+ignore = [
+    "E501",  # longitud de línea: la gestiona el formateador
+    "B008",  # dependencias en defaults de FastAPI
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["providers", "server"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
