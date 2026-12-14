@@ -16,8 +16,8 @@ from fastapi.responses import FileResponse, JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 
 # Import video processing
-from moviepy import CompositeVideoClip, ImageClip, TextClip, concatenate_videoclips
-from PIL import Image, ImageDraw
+from moviepy import ImageClip, concatenate_videoclips
+from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
@@ -80,6 +80,43 @@ def _resolve_font() -> Optional[str]:
 FONT_PATH = _resolve_font()
 if FONT_PATH is None:
     logger.warning("No se ha encontrado ninguna fuente TTF: los vídeos irán sin rótulo")
+
+
+def _composition_hint(aspect_ratio: str) -> str:
+    """Traduce el formato del vídeo a una pista que el modelo de imagen entiende.
+
+    Sin esto las imágenes llegan con el encuadre que le apetezca al modelo y el
+    vídeo queda con bandas negras (letterbox) al forzar el formato final.
+    """
+    return {
+        "9:16": "vertical 9:16, subject centered, space at top for text",
+        "16:9": "wide horizontal 16:9, cinematic framing",
+        "1:1": "square 1:1, centered subject",
+    }.get(aspect_ratio, "balanced")
+
+
+def _draw_scene_label(img: Image.Image, number: int) -> None:
+    """Escribe "Scene N" sobre la imagen, en el propio bitmap.
+
+    Antes se hacía con TextClip + CompositeVideoClip, que duplicaba la memoria
+    por escena (~100 MB a 1080x1920) hasta reventar el proceso con 5 escenas.
+    Dibujar con Pillow cuesta una fracción y no añade clips al compositor.
+    """
+    if not FONT_PATH:
+        return
+    try:
+        font = ImageFont.truetype(FONT_PATH, 50)
+    except OSError as e:
+        logger.warning(f"No se pudo cargar la fuente {FONT_PATH}: {e}")
+        return
+
+    draw = ImageDraw.Draw(img)
+    text = f"Scene {number}"
+    # Centrado en horizontal, a 50 px del borde superior, con contorno para que
+    # se lea sobre cualquier fondo.
+    left, _, right, _ = draw.textbbox((0, 0), text, font=font, stroke_width=2)
+    x = (img.width - (right - left)) // 2 - left
+    draw.text((x, 50), text, font=font, fill='white', stroke_width=2, stroke_fill='black')
 
 
 async def _fail_stuck_videos() -> int:
@@ -206,7 +243,8 @@ Keep it engaging and platform-appropriate!"""
             logger.error(f"Script generation failed: {e}")
             raise Exception(f"Failed to generate script: {e}") from e
     
-    async def generate_images(self, script: str, count: int = 5) -> List[bytes]:
+    async def generate_images(self, script: str, count: int = 5,
+                             aspect_ratio: str = "auto") -> List[bytes]:
         """Generate images for each scene (Imagen if configured, fallback otherwise)."""
         try:
             # Extract scene descriptions from script
@@ -220,7 +258,11 @@ Keep it engaging and platform-appropriate!"""
             for i, scene in enumerate(scenes[:count]):
                 # Clean scene description
                 scene_text = scene.replace(f'[Scene {i+1}]', '').strip()
-                prompt = f"Cinematic, high-quality image: {scene_text[:200]}, vibrant colors, professional photography"
+                prompt = (
+                    f"Cinematic, high-quality image: {scene_text[:200]}, "
+                    f"{_composition_hint(aspect_ratio)} composition, "
+                    "vibrant colors, professional photography"
+                )
                 prompts.append(prompt)
             
             # If we don't have enough scenes, create generic prompts
@@ -287,42 +329,22 @@ Keep it engaging and platform-appropriate!"""
             duration_per_clip = 3.0  # 3 seconds per image
             
             for i, img_bytes in enumerate(images):
-                # Load image
-                img = Image.open(io.BytesIO(img_bytes))
-                
-                # Resize to fit dimensions while maintaining aspect ratio
+                # Cargar y encajar la imagen en el lienzo final
+                img = Image.open(io.BytesIO(img_bytes)).convert('RGB')
                 img.thumbnail((width, height), Image.Resampling.LANCZOS)
-                
-                # Create new image with correct dimensions and paste resized image
+
                 final_img = Image.new('RGB', (width, height), (20, 20, 30))
                 offset = ((width - img.width) // 2, (height - img.height) // 2)
                 final_img.paste(img, offset)
-                
-                # Convert to numpy array
-                img_array = np.array(final_img)
-                
-                # Create clip
-                clip = ImageClip(img_array).with_duration(duration_per_clip)
-                
-                # Add text overlay with scene number
-                if FONT_PATH:
-                    try:
-                        txt_clip = TextClip(
-                            f"Scene {i+1}",
-                            fontsize=50,
-                            color='white',
-                            font=FONT_PATH,
-                            stroke_color='black',
-                            stroke_width=2
-                        ).with_position(('center', 50)).with_duration(duration_per_clip)
 
-                        clip = CompositeVideoClip([clip, txt_clip])
-                    except Exception as e:
-                        logger.warning(f"Failed to add text overlay: {e}")
-                
-                clips.append(clip)
+                # Rótulo dibujado en el bitmap: nada de clips extra
+                _draw_scene_label(final_img, i + 1)
+
+                clips.append(ImageClip(np.array(final_img)).with_duration(duration_per_clip))
             
             # Concatenate all clips
+            # "compose" mantiene el render acotado en memoria. Probado con "chain"
+            # (más rápido en teoría) y el proceso se queda sin memoria al escribir.
             final_video = concatenate_videoclips(clips, method="compose")
             
             # Save video
@@ -375,7 +397,7 @@ async def process_video_generation(video_id: str, topic: str, platform: str, asp
         )
         
         # Generate images
-        images = await video_service.generate_images(script, count=5)
+        images = await video_service.generate_images(script, count=5, aspect_ratio=aspect_ratio)
         
         # Create video (runs in thread pool)
         loop = asyncio.get_event_loop()
@@ -601,13 +623,18 @@ async def download_video(video_id: str):
 
 @api_router.get("/health")
 async def health():
-    """Comprueba el estado real del servicio (BD incluida)."""
+    """Comprueba el estado real del servicio (BD incluida).
+
+    El ping va con su propio timeout (2 s) en vez de heredar los 5 s del cliente:
+    un healthcheck lento hace que Docker/K8s maten el contenedor por timeout en
+    lugar de por el estado real.
+    """
     mongo_ok = True
     try:
-        await client.admin.command('ping')
-    except Exception as e:
+        await asyncio.wait_for(client.admin.command('ping'), timeout=2)
+    except Exception as e:  # también asyncio.TimeoutError (es subclase desde 3.11)
         mongo_ok = False
-        logger.warning(f"Healthcheck: MongoDB no responde ({e})")
+        logger.warning(f"Healthcheck: MongoDB no responde ({type(e).__name__})")
 
     payload = {
         "status": "ok" if mongo_ok else "degraded",

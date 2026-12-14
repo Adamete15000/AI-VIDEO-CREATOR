@@ -48,6 +48,56 @@ commiteado, así que las instalaciones futuras son reproducibles.
 
 ---
 
+## 🔁 Segunda pasada: probar el pipeline de verdad
+
+En la primera revisión no pude ejecutar la generación de vídeo (faltaban las claves y el paquete
+privado). Al desacoplarlo ya se puede, así que monté una prueba que **genera un mp4 real** con el LLM,
+las imágenes y Mongo simulados. Aparecieron dos bugs que ningún análisis estático habría visto:
+
+### El rótulo de escena nunca se dibujaba
+
+`TextClip(f"Scene {i+1}", fontsize=50, font="Arial", ...)` usaba la firma de MoviePy 1.x. En 2.x la
+firma es `TextClip(font=<ruta>, text=..., font_size=...)`, y la llamada lanzaba
+`multiple values for argument 'font'`. Estaba dentro de un `try/except` que solo escribía un warning,
+así que **llevaba desde noviembre generando vídeos sin rótulo sin que nadie se enterase**.
+
+### El render se quedaba sin memoria
+
+Cada escena montaba un `CompositeVideoClip` para superponer el texto. Eso duplica los buffers: unos
+**100 MB por escena** a 1080x1920. Con 5 escenas son ~700 MB y el proceso moría por OOM (`Killed`)
+en una máquina de 1 GB — es decir, el flujo normal de la app no cabía en un contenedor pequeño.
+
+**Solución:** el rótulo se dibuja con Pillow sobre el propio bitmap (`_draw_scene_label`) antes de
+crear el `ImageClip`. Mismo resultado visual, sin clips extra. También probé `concatenate_videoclips`
+con `method="chain"` (teóricamente más rápido), pero consume aún más memoria al escribir, así que se
+queda `compose` con un comentario explicando por qué.
+
+**Resultado verificado** (`backend/tests/test_pipeline.py`, ahora en el repo):
+
+```
+guion -> 5 imágenes -> job-e2e.mp4
+status: completed · 40 KB · 15,0 s · 1080x1920 · 24 fps
+```
+
+El test comprueba status, existencia del fichero, formato, duración y fps. Corre con `RUN_SLOW=1`
+y está también en el CI, así que la próxima subida de MoviePy que rompa esto se verá en el PR.
+
+### Otras mejoras de esta pasada
+
+- **Imágenes compuestas para el encuadre.** El prompt ahora incluye la pista de composición
+  (`vertical 9:16`, `wide 16:9`, `square 1:1`). Antes se pedían imágenes cuadradas y el vídeo vertical
+  salía con bandas negras.
+- **`/api/health` acotado a 2 s.** El ping a Mongo heredaba los 5 s del cliente, justo el límite del
+  `HEALTHCHECK` del Dockerfile: el contenedor se marcaba unhealthy por timeout en vez de por estado.
+- **`requirements.txt` de 116 a 42 paquetes.** Calculé el árbol real de dependencias con `pipdeptree`
+  desde lo que el código importa, y quité lo que nadie necesita (`stripe`, `boto3`, `bcrypt`, `passlib`,
+  `python-jose`, `pandas`, `litellm`, `huggingface_hub`, `s5cmd`, `jq`, `pandas`…).
+  **Verificado en un venv limpio**: instala, y los 8 tests pasan.
+- **Los tests ya no se pisan.** El smoke test stubbeaba `moviepy` en `sys.modules` y rompía el test
+  del pipeline. Ahora solo stubbea si la librería real no está instalada, y marca el stub.
+
+---
+
 ## 🟠 Importante
 
 | Problema | Arreglo |
@@ -124,10 +174,11 @@ git branch revision-2026-12 && git push origin revision-2026-12
 ## Verificación
 
 ```
-ruff check .            → All checks passed
-pytest                  → 5 passed
-npm run build           → Compiled successfully (156 KB gzip)
-pip install --dry-run   → 116 dependencias resueltas
+ruff check .              → All checks passed
+pytest                    → 6 passed, 2 skipped (rápidos)
+RUN_SLOW=1 pytest         → 8 passed (incluye render real de mp4)
+npm install && npm run build → Compiled successfully (156 KB gzip)
+pip install -r requirements.txt (venv limpio) → 42 paquetes, OK
 ```
 
 ---

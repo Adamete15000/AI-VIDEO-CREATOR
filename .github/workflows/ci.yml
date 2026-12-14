@@ -22,11 +22,14 @@ jobs:
       - name: Instalar dependencias
         run: |
           python -m pip install --upgrade pip
-          pip install ruff pytest fastapi motor python-dotenv pillow numpy httpx
+          pip install ruff pytest httpx fastapi motor python-dotenv \
+                      pillow numpy moviepy openai google-genai
       - name: Lint
         run: ruff check .
-      - name: Tests
+      - name: Tests rápidos
         run: pytest tests -q
+      - name: Test de integración (renderiza un mp4 real)
+        run: RUN_SLOW=1 pytest tests -q
 
   frontend:
     name: Frontend (build)

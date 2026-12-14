@@ -113,11 +113,15 @@ fallidos los jobs que se quedaron en `queued`/`generating` más de `STUCK_JOB_TI
 ```bash
 cd backend
 pip install -r requirements-dev.txt
-pytest tests -q
+pytest tests -q            # 6 tests rápidos (~5 s)
+
+RUN_SLOW=1 pytest tests -q # incluye el pipeline completo (~55 s)
 ```
 
-`tests/test_smoke.py` arranca la app con las dependencias pesadas stubbeadas y comprueba rutas,
-validación de entrada, healthcheck y que CORS no queda abierto por accidente.
+- `tests/test_smoke.py` — arranca la app, comprueba rutas, validación de entrada, healthcheck y que
+  CORS no queda abierto por accidente.
+- `tests/test_pipeline.py` — genera un **mp4 real** con MoviePy (LLM, imágenes y Mongo simulados) y
+  verifica formato, duración y fps. Es el test que detecta roturas al subir de versión de MoviePy.
 
 ```bash
 cd backend && ruff check .   # lint (configuración en backend/pyproject.toml)
@@ -147,6 +151,7 @@ frontend/
   Para producción, cámbialo por una cola real (RQ, Celery, Arq).
 - El mp4 no lleva audio ni subtítulos; el rótulo es solo el número de escena.
 - Los vídeos se acumulan en disco: no hay limpieza automática.
+- El render pide ~700 MB de RAM con 5 escenas a 1080x1920 (MoviePy compone en memoria).
 
 ## Licencia
 
