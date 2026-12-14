@@ -2,9 +2,7 @@
   "files": {
     "main.css": "./static/css/main.d81769cf.css",
     "main.js": "./static/js/main.bf73b66c.js",
-    "index.html": "./index.html",
-    "main.d81769cf.css.map": "./static/css/main.d81769cf.css.map",
-    "main.bf73b66c.js.map": "./static/js/main.bf73b66c.js.map"
+    "index.html": "./index.html"
   },
   "entrypoints": [
     "static/css/main.d81769cf.css",
