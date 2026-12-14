@@ -1,6 +1,6 @@
 FROM python:3.12-slim
 
-# ffmpeg lo necesita MoviePy para codificar el mp4; DejaVu evita el fallo del TextClip
+# ffmpeg para el montaje; las fuentes DejaVu son las que dibujan los subtítulos
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ffmpeg fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*

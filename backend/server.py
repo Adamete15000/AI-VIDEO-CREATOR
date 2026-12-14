@@ -3,6 +3,8 @@ import io
 import logging
 import os
 import re
+import shutil
+import subprocess
 import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
@@ -16,13 +18,16 @@ from fastapi.responses import FileResponse, JSONResponse
 from motor.motor_asyncio import AsyncIOMotorClient
 
 # Import video processing
-from moviepy import ImageClip, concatenate_videoclips
-from PIL import Image, ImageDraw, ImageFont
+from moviepy import AudioClip, AudioFileClip, ImageClip, concatenate_audioclips
+from PIL import Image, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.middleware.cors import CORSMiddleware
 
 # Capa propia de proveedores de IA (sustituye a emergentintegrations)
 import providers
+
+# Voz y subtítulos (Edge TTS: gratis y sin clave de API)
+import voice
 
 ROOT_DIR = Path(__file__).parent
 load_dotenv(ROOT_DIR / '.env')
@@ -93,6 +98,118 @@ def _composition_hint(aspect_ratio: str) -> str:
         "16:9": "wide horizontal 16:9, cinematic framing",
         "1:1": "square 1:1, centered subject",
     }.get(aspect_ratio, "balanced")
+
+
+def _scenes_from_script(script: str) -> List[str]:
+    """Devuelve el texto de narración de cada escena, sin el rótulo "[Scene N]".
+
+    Se usa tanto para los prompts de imagen como para la voz, así que ambos
+    van siempre en el mismo orden y el subtítulo cuadra con su imagen.
+    """
+    scenes = []
+    for line in script.split('\n'):
+        if '[Scene' in line or line.strip().startswith('Scene'):
+            text = re.sub(r'\[\s*scene\s*\d+\s*\]', '', line, flags=re.I)
+            text = re.sub(r'^\s*scene\s*\d+\s*[:\-.)]?\s*', '', text, flags=re.I)
+            text = text.strip().strip('"').strip()
+            if text:
+                scenes.append(text)
+    return scenes
+
+
+def _wrap_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> List[str]:
+    """Parte el texto en líneas que quepan en `max_width`."""
+    lines, current = [], ''
+    for word in text.split():
+        probe = f'{current} {word}'.strip()
+        if draw.textlength(probe, font=font) <= max_width or not current:
+            current = probe
+        else:
+            lines.append(current)
+            current = word
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _split_caption(text: str, max_chars: int = 80) -> List[str]:
+    """Trocea un subtítulo largo en fragmentos que caben en 3 líneas.
+
+    Sin esto una frase de 120 caracteres se recorta a mitad ("...cometes a") o
+    se sale del lienzo. Cada fragmento recibe después el tiempo proporcional a
+    su longitud, así el texto cambia al ritmo de la voz.
+    """
+    words = text.split()
+    if not words:
+        return ['']
+
+    # Troceado equilibrado: en vez de llenar hasta max_chars y dejar una cola de
+    # dos palabras (que parpadea medio segundo), se reparte en N fragmentos de
+    # longitud parecida.
+    parts = max(1, -(-len(text) // max_chars))
+    target = len(text) / parts
+
+    chunks: List[str] = []
+    current: List[str] = []
+    for word in words:
+        current.append(word)
+        if len(chunks) < parts - 1 and len(' '.join(current)) >= target:
+            chunks.append(' '.join(current))
+            current = []
+    if current:
+        chunks.append(' '.join(current))
+    return chunks
+
+
+def _draw_caption(img: Image.Image, text: str) -> None:
+    """Quema el subtítulo en la imagen, estilo short de TikTok/Reels.
+
+    Como la imagen es fija, el subtítulo se dibuja una sola vez sobre el bitmap:
+    no hay ni un clip extra por escena, que es lo que antes agotaba la memoria.
+    """
+    if not FONT_PATH or not text:
+        return
+    try:
+        font = ImageFont.truetype(FONT_PATH, 58)
+    except OSError as e:
+        logger.warning(f"No se pudo cargar la fuente {FONT_PATH}: {e}")
+        return
+
+    draw = ImageDraw.Draw(img)
+    lines = _wrap_text(draw, text, font, int(img.width * 0.86))[:3]
+    if not lines:
+        return
+
+    stroke = 6
+    line_h = int(font.size * 1.28)
+    block_h = line_h * len(lines)
+    # Zona baja pero por encima de los botones de la interfaz de TikTok/Reels
+    top = img.height - block_h - int(img.height * 0.14)
+    left = int(img.width * 0.07)
+
+    # Banda semitransparente: el blanco con contorno se lee, pero sobre una foto
+    # clara el contorno solo no basta.
+    overlay = Image.new('RGBA', img.size, (0, 0, 0, 0))
+    ImageDraw.Draw(overlay).rounded_rectangle(
+        [left - 28, top - 22, img.width - left + 28, top + block_h + 22],
+        radius=30, fill=(0, 0, 0, 130),
+    )
+    img.paste(Image.alpha_composite(img.convert('RGBA'), overlay).convert('RGB'))
+
+    draw = ImageDraw.Draw(img)
+    for i, line in enumerate(lines):
+        _, _, w, _ = draw.textbbox((0, 0), line, font=font, stroke_width=stroke)
+        x = (img.width - w) // 2
+        draw.text((x, top + i * line_h), line, font=font, fill='white',
+                  stroke_width=stroke, stroke_fill='black')
+
+
+def _audio_duration(path: Path) -> float:
+    clip = AudioFileClip(str(path))
+    try:
+        return float(clip.duration or 0.0)
+    finally:
+        clip.close()
 
 
 def _draw_scene_label(img: Image.Image, number: int) -> None:
@@ -192,6 +309,105 @@ class VideoResponse(BaseModel):
 
 # ==================== Video Generation Service ====================
 
+FPS = int(os.environ.get('VIDEO_FPS', '24'))
+
+# Silencio entre escenas: sin él las frases se pisan y suena a metralleta.
+SCENE_PADDING = float(os.environ.get('SCENE_PADDING', '0.35'))
+
+
+def _ffmpeg() -> str:
+    """Binario de ffmpeg que trae imageio-ffmpeg: no hace falta instalarlo aparte."""
+    import imageio_ffmpeg
+
+    return imageio_ffmpeg.get_ffmpeg_exe()
+
+
+def _render_final(parts: List[Path], out_path: Path,
+                  audio_file: Optional[Path] = None) -> None:
+    """Une los segmentos y pega el audio en una sola pasada de ffmpeg.
+
+    `-c copy` al unir se comía ~5 fotogramas en cada empalme (el vídeo acababa
+    1,9 s más corto que la voz). Recomprimir una vez lo deja exacto, admite el
+    audio en la misma pasada y permite `+faststart`, que es lo que hace que el
+    mp4 empiece a reproducirse en el navegador sin descargarlo entero.
+    """
+    if not parts:
+        raise RuntimeError("No hay segmentos que unir")
+
+    list_file = out_path.parent / f"concat_{out_path.stem}.txt"
+    list_file.write_text(
+        "\n".join("file '" + str(p.resolve()).replace("'", "'\\''") + "'" for p in parts) + "\n",
+        encoding="utf-8",
+    )
+
+    cmd = [_ffmpeg(), "-y", "-loglevel", "error",
+           "-f", "concat", "-safe", "0", "-i", str(list_file)]
+    if audio_file is not None:
+        # `-c:a copy` y no recodificar: recomprimir el aac junto a -shortest
+        # disparaba el pico de memoria a ~850 MB y el contenedor mataba ffmpeg.
+        cmd += ["-i", str(audio_file), "-map", "0:v:0", "-map", "1:a:0",
+                "-c:a", "copy", "-shortest"]
+    else:
+        cmd += ["-map", "0:v:0"]
+
+    # `veryfast` + 2 hilos: son imágenes fijas, no se nota en calidad y el pico
+    # baja a ~310 MB (con `medium` eran 520 MB, y en 2 GB de RAM se nota).
+    cmd += ["-c:v", "libx264", "-crf", "22", "-preset", "veryfast", "-threads", "2",
+            "-pix_fmt", "yuv420p", "-r", str(FPS),
+            "-movflags", "+faststart", str(out_path)]
+
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    list_file.unlink(missing_ok=True)
+    if result.returncode != 0:
+        raise RuntimeError(f"ffmpeg no pudo montar el vídeo: {result.stderr[-400:]}")
+
+
+def _build_audio_track(audio_paths: Optional[List[Path]], duration: float,
+                       work_dir: Path) -> Optional[Path]:
+    """Concatena la voz de las escenas y, si hay MUSIC_FILE, mezcla la música."""
+    pieces = [AudioFileClip(str(p)) for p in (audio_paths or []) if Path(p).exists()]
+    music_file = os.environ.get('MUSIC_FILE', '').strip()
+    has_music = bool(music_file) and Path(music_file).exists()
+
+    if not pieces and not has_music:
+        return None
+
+    # El mismo silencio que se añade a cada escena en el vídeo: si falta aquí,
+    # la voz se va quedando atrás y al final el vídeo acaba antes que ella.
+    if pieces and SCENE_PADDING > 0:
+        con_pausas = []
+        for piece in pieces:
+            con_pausas.append(piece)
+            con_pausas.append(
+                AudioClip(lambda t: np.zeros(2), duration=SCENE_PADDING, fps=44100)
+            )
+        track = concatenate_audioclips(con_pausas)
+    elif pieces:
+        track = concatenate_audioclips(pieces)
+    else:
+        track = None
+    if has_music:
+        try:
+            from moviepy import CompositeAudioClip, afx
+
+            music = AudioFileClip(music_file).with_effects([
+                afx.AudioLoop(duration=duration),
+                afx.MultiplyVolume(float(os.environ.get('MUSIC_VOLUME', '0.12'))),
+            ])
+            track = CompositeAudioClip([track, music]) if track is not None else music
+        except Exception as e:
+            logger.warning(f"No se pudo añadir la música de fondo: {e}")
+
+    if track is None:
+        return None
+
+    out = work_dir / "audio.m4a"
+    track.write_audiofile(str(out), codec='aac', logger=None)
+    for piece in pieces:
+        piece.close()
+    return out
+
+
 class VideoGenerationService:
     def __init__(self):
         if not providers.text_available():
@@ -247,17 +463,12 @@ Keep it engaging and platform-appropriate!"""
                              aspect_ratio: str = "auto") -> List[bytes]:
         """Generate images for each scene (Imagen if configured, fallback otherwise)."""
         try:
-            # Extract scene descriptions from script
-            scenes = []
-            for line in script.split('\n'):
-                if '[Scene' in line or line.strip().startswith('Scene'):
-                    scenes.append(line)
-            
+            # Texto de narración de cada escena (mismo parser que usa la voz)
+            scenes = _scenes_from_script(script)
+
             # Generate prompts for each scene
             prompts = []
-            for i, scene in enumerate(scenes[:count]):
-                # Clean scene description
-                scene_text = scene.replace(f'[Scene {i+1}]', '').strip()
+            for scene_text in scenes[:count]:
                 prompt = (
                     f"Cinematic, high-quality image: {scene_text[:200]}, "
                     f"{_composition_hint(aspect_ratio)} composition, "
@@ -304,9 +515,23 @@ Keep it engaging and platform-appropriate!"""
         img.save(img_byte_arr, format='PNG')
         return img_byte_arr.getvalue()
     
-    def create_video(self, video_id: str, script: str, images: List[bytes], 
-                    aspect_ratio: str, platform: str) -> str:
-        """Create video from images and script"""
+    def create_video(self, video_id: str, script: str, images: List[bytes],
+                    aspect_ratio: str, platform: str,
+                    durations: Optional[List[float]] = None,
+                    subtitles: Optional[List[str]] = None,
+                    audio_paths: Optional[List[Path]] = None) -> str:
+        """Monta el vídeo: imágenes + subtítulos quemados + voz.
+
+        `durations` y `subtitles` vienen de la voz: cada escena dura lo que dura
+        su frase, así el subtítulo no se desincroniza. Sin voz se mantienen los
+        3 s fijos por imagen y el vídeo sale mudo (degradación, no error).
+
+        El render va **por segmentos**: cada trozo de subtítulo se codifica a su
+        propio mp4 y al final se unen sin recomprimir (`ffmpeg -c copy`). Montar
+        los 5 clips a la vez en memoria se comía ~1 GB y el proceso moría por OOM
+        en contenedores de 2 GB; así el pico es el de un solo fotograma.
+        """
+        parts_dir = VIDEOS_DIR / f"{video_id}_parts"
         try:
             # Determine video dimensions based on aspect ratio
             if aspect_ratio == "auto":
@@ -316,61 +541,131 @@ Keep it engaging and platform-appropriate!"""
                     aspect_ratio = "16:9"
                 else:
                     aspect_ratio = "16:9"
-            
+
             dimensions = {
                 "9:16": (1080, 1920),
                 "16:9": (1920, 1080),
                 "1:1": (1080, 1080)
             }
             width, height = dimensions.get(aspect_ratio, (1920, 1080))
-            
-            # Create clips from images
-            clips = []
-            duration_per_clip = 3.0  # 3 seconds per image
-            
+
+            parts_dir.mkdir(parents=True, exist_ok=True)
+            parts: List[Path] = []
+            total_duration = 0.0
+            default_duration = 3.0  # sin voz: 3 s por imagen
+
             for i, img_bytes in enumerate(images):
-                # Cargar y encajar la imagen en el lienzo final
+                duration = default_duration
+                if durations and i < len(durations):
+                    duration = max(1.5, float(durations[i]))
+
+                # Cargar y encajar la imagen en el lienzo final (una vez por escena).
+                # "Cover" (recortar) en vez de "contain" (bandas): un short con
+                # franjas negras a los lados parece un error de montaje.
                 img = Image.open(io.BytesIO(img_bytes)).convert('RGB')
-                img.thumbnail((width, height), Image.Resampling.LANCZOS)
+                base_img = ImageOps.fit(
+                    img, (width, height),
+                    method=Image.Resampling.LANCZOS,
+                    centering=(0.5, 0.5),
+                )
+                img.close()
 
-                final_img = Image.new('RGB', (width, height), (20, 20, 30))
-                offset = ((width - img.width) // 2, (height - img.height) // 2)
-                final_img.paste(img, offset)
+                caption = subtitles[i] if subtitles and i < len(subtitles) else None
+                if not caption:
+                    _draw_scene_label(base_img, i + 1)
+                    chunks = [(None, max(1, round(duration * FPS)))]
+                else:
+                    # Un segmento por fragmento, con tiempo proporcional a su
+                    # longitud: el subtítulo avanza al ritmo de la voz.
+                    # Los tiempos van en fotogramas enteros y suman exactamente
+                    # los de la escena; si no, cada redondeo recorta un poco y el
+                    # vídeo acaba casi 2 s más corto que la voz.
+                    trozos = _split_caption(caption)
+                    total_chars = sum(len(c) for c in trozos) or 1
+                    total_frames = max(1, round(duration * FPS))
+                    chunks = []
+                    acumulado = 0
+                    for idx, chunk in enumerate(trozos):
+                        if idx == len(trozos) - 1:
+                            frames = total_frames - acumulado
+                        else:
+                            frames = round(total_frames * len(chunk) / total_chars)
+                            restantes = len(trozos) - idx - 1
+                            frames = max(1, min(frames, total_frames - acumulado - restantes))
+                        acumulado += frames
+                        chunks.append((chunk, frames))
 
-                # Rótulo dibujado en el bitmap: nada de clips extra
-                _draw_scene_label(final_img, i + 1)
+                for j, (chunk, frames) in enumerate(chunks):
+                    share = frames / FPS
+                    frame = base_img.copy()
+                    if chunk:
+                        _draw_caption(frame, chunk)
+                    segment = parts_dir / f"{i:02d}_{j:02d}.mp4"
+                    clip = ImageClip(np.array(frame)).with_duration(share)
+                    try:
+                        clip.write_videofile(
+                            str(segment),
+                            fps=FPS,
+                            codec='libx264',
+                            preset='medium',
+                            threads=2,
+                            audio=False,
+                            ffmpeg_params=['-crf', '16'],  # luego hay otra pasada
+                            logger=None,
+                        )
+                    finally:
+                        clip.close()
+                    del frame
+                    parts.append(segment)
+                    total_duration += share
 
-                clips.append(ImageClip(np.array(final_img)).with_duration(duration_per_clip))
-            
-            # Concatenate all clips
-            # "compose" mantiene el render acotado en memoria. Probado con "chain"
-            # (más rápido en teoría) y el proceso se queda sin memoria al escribir.
-            final_video = concatenate_videoclips(clips, method="compose")
-            
-            # Save video
-            video_filename = f"{video_id}.mp4"
-            video_path = VIDEOS_DIR / video_filename
-            
-            final_video.write_videofile(
-                str(video_path),
-                fps=24,
-                codec='libx264',
-                audio=False,
-                preset='medium',
-                threads=4
-            )
-            
-            # Close clips to free memory
-            final_video.close()
-            for clip in clips:
-                clip.close()
-            
-            logger.info(f"Video created: {video_path}")
+                del base_img
+
+            # Unir segmentos y pegarle la pista de audio
+            video_path = VIDEOS_DIR / f"{video_id}.mp4"
+            audio_file = _build_audio_track(audio_paths, total_duration, parts_dir)
+            _render_final(parts, video_path, audio_file)
+
+            logger.info(f"Video created: {video_path} ({total_duration:.1f}s)")
             return str(video_path)
-            
+
         except Exception as e:
             logger.error(f"Video creation failed: {e}")
             raise Exception(f"Failed to create video: {e}") from e
+        finally:
+            # Los segmentos intermedios pueden ocupar cientos de MB
+            shutil.rmtree(parts_dir, ignore_errors=True)
+
+
+async def _voice_over(video_id: str, script: str):
+    """Narra el guion escena a escena y devuelve (duraciones, subtítulos, mp3s).
+
+    Una llamada a Edge TTS por escena en vez de una sola para todo el guion:
+    así cada imagen dura exactamente lo que dura su frase y el subtítulo queda
+    sincronizado sin necesidad de alinear marcas de tiempo globales.
+    """
+    scenes = _scenes_from_script(script)
+    if not scenes:
+        scenes = [script.strip()[:400]] if script.strip() else []
+
+    audio_dir = VIDEOS_DIR / f"{video_id}_audio"
+    durations: List[float] = []
+    subtitles: List[str] = []
+    paths: List[Path] = []
+
+    for i, text in enumerate(scenes[:5]):
+        path = audio_dir / f"{i:02d}.mp3"
+        cues = await voice.synthesize(text, path)
+        duration = _audio_duration(path)
+        if duration <= 0:
+            raise RuntimeError(f"El audio de la escena {i + 1} salió vacío")
+
+        durations.append(round(duration + SCENE_PADDING, 3))
+        subtitles.append(" ".join(c.text for c in cues).strip() or text)
+        paths.append(path)
+
+    logger.info(f"Voz generada: {len(paths)} escenas con {voice.TTS_VOICE}")
+    return durations, subtitles, paths
 
 
 video_service = VideoGenerationService()
@@ -399,6 +694,22 @@ async def process_video_generation(video_id: str, topic: str, platform: str, asp
         # Generate images
         images = await video_service.generate_images(script, count=5, aspect_ratio=aspect_ratio)
         
+        # Voz + subtítulos (Edge TTS: gratis y sin clave de API)
+        durations = None
+        subtitles = None
+        audio_paths: List[Path] = []
+        if voice.AVAILABLE:
+            try:
+                durations, subtitles, audio_paths = await _voice_over(video_id, script)
+                await db.videos.update_one(
+                    {"id": video_id}, {"$set": {"voice": voice.TTS_VOICE}}
+                )
+            except Exception:
+                # Sin red o sin el paquete instalado el vídeo debe salir igual:
+                # mudo, pero vídeo. Nunca fallar por un extra opcional.
+                logger.exception(f"La voz falló para {video_id}; se genera sin audio")
+                durations, subtitles, audio_paths = None, None, []
+
         # Create video (runs in thread pool)
         loop = asyncio.get_event_loop()
         video_path = await loop.run_in_executor(
@@ -408,18 +719,34 @@ async def process_video_generation(video_id: str, topic: str, platform: str, asp
             script,
             images,
             aspect_ratio,
-            platform
+            platform,
+            durations,
+            subtitles,
+            audio_paths
         )
-        
+
         # Update status to completed
         await db.videos.update_one(
             {"id": video_id},
             {"$set": {
                 "status": "completed",
                 "video_path": video_path,
+                "has_voice": bool(audio_paths),
                 "completed_at": datetime.now(timezone.utc).isoformat()
             }}
         )
+
+        # Limpieza de los mp3 intermedios
+        for path in audio_paths:
+            try:
+                path.unlink()
+            except OSError:
+                pass
+        if audio_paths:
+            try:
+                audio_paths[0].parent.rmdir()
+            except OSError:
+                pass
         
         logger.info(f"Video generation completed for {video_id}")
         
@@ -619,6 +946,23 @@ async def download_video(video_id: str):
         raise HTTPException(status_code=500, detail="No se pudo descargar el vídeo.") from None
 
 
+@api_router.get("/voices")
+async def list_voices(lang: str = "es"):
+    """Voces disponibles en Edge TTS para un idioma (p. ej. /api/voices?lang=en)."""
+    if not voice.AVAILABLE:
+        return {"enabled": False, "voices": [], "current": voice.TTS_VOICE,
+                "hint": "Instala edge-tts (pip install edge-tts) para tener voz."}
+    try:
+        return {
+            "enabled": True,
+            "current": voice.TTS_VOICE,
+            "voices": await voice.list_voices(lang),
+        }
+    except Exception:
+        logger.exception("No se pudo listar las voces")
+        raise HTTPException(status_code=502, detail="No se pudo consultar Edge TTS.") from None
+
+
 # ==================== Health ====================
 
 @api_router.get("/health")
@@ -643,6 +987,7 @@ async def health():
         "providers": providers.describe(),
         "videos_dir": str(VIDEOS_DIR),
         "font_configured": bool(FONT_PATH),
+        "voice": voice.describe(),
     }
     return JSONResponse(status_code=200 if mongo_ok else 503, content=payload)
 

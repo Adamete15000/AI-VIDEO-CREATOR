@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
-import { Sparkles, Video, Lightbulb, Download, Clock, CheckCircle2, XCircle, Loader2 } from "lucide-react";
+import { Sparkles, Video, Lightbulb, Download, Clock, CheckCircle2, XCircle, Loader2, Info } from "lucide-react";
 import { isDemo, demoVideoSrc } from "@/lib/demoApi";
 
 // En la demo estática (GitHub Pages) no hay servidor que resuelva rutas, así que
@@ -419,6 +419,11 @@ const VideoCard = ({ video, showDetails = false }) => {
         <div className="flex items-start justify-between">
           <div className="flex-1">
             <CardTitle className="text-white text-lg">{video.title}</CardTitle>
+            {isDemo && video.status === 'completed' && (
+              <Badge variant="outline" className="mt-2 border-amber-500/40 text-amber-300 text-xs">
+                Pre-rendered example
+              </Badge>
+            )}
             <CardDescription className="mt-1">{video.topic}</CardDescription>
           </div>
           <Badge className={`${config.bg} ${config.color} border-0`}>
@@ -441,11 +446,10 @@ const VideoCard = ({ video, showDetails = false }) => {
             src={urlDelVideo(video.id)}
             controls
             loop
-            muted
             playsInline
             preload="metadata"
             data-testid={`preview-${video.id}`}
-            className="w-full max-h-64 rounded-lg border border-zinc-800 bg-black object-contain"
+            className="mx-auto max-h-72 w-auto rounded-lg border border-zinc-800 bg-black"
           />
         )}
         {video.status === 'generating' && (
@@ -480,6 +484,38 @@ const VideoCard = ({ video, showDetails = false }) => {
     </Card>
   );
 };
+
+/**
+ * Aviso de modo demo.
+ *
+ * La web de GitHub Pages no tiene backend: el "servidor" es un simulador en el
+ * navegador y todos los vídeos que se crean apuntan al mismo mp4 de ejemplo.
+ * Sin este cartel parece que la app está rota o que "siempre sale el mismo
+ * vídeo" es un fallo; con él queda claro qué es la demo y dónde está lo real.
+ */
+const DemoBanner = () => (
+  <div className="bg-amber-500/10 border-b border-amber-500/30" data-testid="demo-banner">
+    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3 flex flex-col sm:flex-row sm:items-center gap-2 sm:gap-4">
+      <span className="inline-flex items-center gap-2 text-amber-300 text-sm font-semibold whitespace-nowrap">
+        <Info className="w-4 h-4" />
+        Demo mode
+      </span>
+      <p className="text-sm text-amber-100/80 flex-1">
+        This is a static build on GitHub Pages: the backend is simulated in your
+        browser, so every video you create is the same pre-rendered example (voice
+        + burned-in subtitles). Run the backend locally to generate real ones.
+      </p>
+      <a
+        href="https://github.com/adamete15000/AI-VIDEO-CREATOR#quick-start"
+        target="_blank"
+        rel="noreferrer"
+        className="text-sm font-medium text-amber-300 underline decoration-amber-500/40 hover:text-amber-200 whitespace-nowrap"
+      >
+        How to run it →
+      </a>
+    </div>
+  </div>
+);
 
 const Navigation = () => {
   return (
@@ -523,6 +559,7 @@ function App() {
     <div className="App">
       <Router>
         <Navigation />
+        {isDemo && <DemoBanner />}
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
           <Routes>
             <Route path="/" element={<Dashboard />} />

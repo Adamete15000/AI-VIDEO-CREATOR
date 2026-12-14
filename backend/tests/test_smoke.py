@@ -55,7 +55,9 @@ _stub(
     ImageClip=FakeClip,
     TextClip=FakeClip,
     CompositeVideoClip=FakeClip,
+    AudioFileClip=FakeClip,
     concatenate_videoclips=lambda clips, **kwargs: FakeClip(),
+    concatenate_audioclips=lambda clips, **kwargs: FakeClip(),
 )
 
 import server  # noqa: E402, I001  (necesita los stubs de arriba)
@@ -101,3 +103,22 @@ def test_health_expone_el_estado_de_los_proveedores():
     body = client.get("/api/health").json()
     assert body["providers"]["text"]["configured"] is True
     assert "model" in body["providers"]["images"]
+
+
+def test_health_informa_de_la_voz():
+    """/api/health debe decir si hay voz, para no adivinar por qué un vídeo sale mudo."""
+    payload = client.get("/api/health").json()
+    assert "voice" in payload
+    assert set(payload["voice"]) >= {"enabled", "voice", "engine"}
+
+
+def test_voices_endpoint_responde():
+    """El endpoint de voces contesta siempre, con o sin edge-tts instalado."""
+    r = client.get("/api/voices?lang=es")
+    assert r.status_code == 200
+    data = r.json()
+    assert "enabled" in data and "current" in data
+    if data["enabled"]:
+        assert isinstance(data.get("voices"), list)
+    else:
+        assert "hint" in data

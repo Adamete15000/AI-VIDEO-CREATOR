@@ -43,6 +43,40 @@ class _FakeDB:
         self.videos = _FakeCollection()
 
 
+SEGUNDOS_POR_ESCENA = 2.0
+
+
+def _fijar_voz(monkeypatch, activa: bool, falla: bool = False):
+    """Doble de Edge TTS: mp3 real de 2 s, sin red.
+
+    La voz de verdad necesita internet, así que en los tests se sustituye por un
+    tono mudo del mismo formato. Lo que se comprueba de verdad es el montaje:
+    duración por escena, subtítulos y pista AAC dentro del mp4.
+    """
+    import voice
+
+    monkeypatch.setattr(voice, "AVAILABLE", activa)
+
+    if not activa:
+        return
+
+    async def fake_synthesize(text, out_path):
+        if falla:
+            raise RuntimeError("Edge TTS sin conexión")
+
+        from moviepy import AudioClip
+
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        clip = AudioClip(lambda t: 0.0 * t, duration=SEGUNDOS_POR_ESCENA, fps=44100)
+        try:
+            clip.write_audiofile(str(out_path), logger=None)
+        finally:
+            clip.close()
+        return [voice.Cue(text=text, start=0.0, end=SEGUNDOS_POR_ESCENA)]
+
+    monkeypatch.setattr(voice, "synthesize", fake_synthesize)
+
+
 @pytest.fixture()
 def entorno(tmp_path, monkeypatch):
     os.environ["MONGO_URL"] = "mongodb://localhost:27017"
@@ -71,6 +105,7 @@ def entorno(tmp_path, monkeypatch):
 
     monkeypatch.setattr(providers, "chat", fake_chat)
     monkeypatch.setattr(providers, "generate_images", fake_images)
+    _fijar_voz(monkeypatch, True)
 
     fake_db = _FakeDB()
     monkeypatch.setattr(server, "db", fake_db)
@@ -96,11 +131,17 @@ def test_pipeline_completo(entorno):
 
     from moviepy import VideoFileClip
 
+    # 5 escenas x (2 s de voz + 0,35 s de respiro)
+    assert doc.get("has_voice") is True
+
     clip = VideoFileClip(str(ruta))
     try:
         assert tuple(clip.size) == (1080, 1920), f"formato incorrecto: {clip.size}"
-        assert 14 < clip.duration < 16, f"duración inesperada: {clip.duration}"
+        assert 10 < clip.duration < 13, f"duración inesperada: {clip.duration}"
         assert clip.fps == 24
+        # La razón de ser de todo esto: el vídeo tiene que llevar audio
+        assert clip.audio is not None, "el mp4 salió mudo"
+        assert clip.audio.duration > 9
     finally:
         clip.close()
 
@@ -119,3 +160,55 @@ def test_error_marca_el_job_como_fallido(entorno, monkeypatch):
     doc = fake_db.videos.docs["job-2"]
     assert doc["status"] == "failed"
     assert "cuota agotada" in doc["error"]
+
+
+def test_sin_voz_el_video_sale_mudo_pero_completo(entorno, monkeypatch):
+    """edge-tts no instalado: degradar a 3 s por imagen, sin romper el job."""
+    server, fake_db, _ = entorno
+    _fijar_voz(monkeypatch, False)
+
+    asyncio.run(server.process_video_generation("job-3", "x", "tiktok", "9:16"))
+
+    doc = fake_db.videos.docs["job-3"]
+    assert doc["status"] == "completed", doc.get("error")
+    assert doc.get("has_voice") is False
+
+    from moviepy import VideoFileClip
+
+    clip = VideoFileClip(doc["video_path"])
+    try:
+        assert 14 < clip.duration < 16, "sin voz deberían ser 3 s por escena"
+        assert clip.audio is None
+    finally:
+        clip.close()
+
+
+def test_fallo_de_voz_no_tumba_el_video(entorno, monkeypatch):
+    """Si Edge TTS no responde (sin red, cuota...) el vídeo sale igual."""
+    server, fake_db, _ = entorno
+    _fijar_voz(monkeypatch, True, falla=True)
+
+    asyncio.run(server.process_video_generation("job-4", "x", "tiktok", "9:16"))
+
+    doc = fake_db.videos.docs["job-4"]
+    assert doc["status"] == "completed", doc.get("error")
+
+
+def test_subtitulos_se_trocean_en_fragmentos_equilibrados(entorno):
+    server, _, _ = entorno
+    frase = (
+        "Sabías que tu móvil se queda sin batería antes por tres errores "
+        "que cometes a diario?"
+    )
+    trozos = server._split_caption(frase)
+    assert len(trozos) == 2
+    assert all(len(t) <= 80 for t in trozos)
+    assert " ".join(trozos) == frase
+    # Nada de colas de dos palabras: los trozos deben ser parecidos
+    assert min(len(t) for t in trozos) > 0.5 * max(len(t) for t in trozos)
+
+
+def test_el_guion_se_parsea_igual_para_imagenes_y_voz(entorno):
+    server, _, _ = entorno
+    guion = "[Scene 1] Uno.\n[Scene 2] Dos.\n[Scene 3] Tres."
+    assert server._scenes_from_script(guion) == ["Uno.", "Dos.", "Tres."]
